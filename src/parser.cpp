@@ -1,44 +1,58 @@
 #include "parser.hpp"
 
+// algorithm — стандартные алгоритмы, например find, min, all_of
 #include <algorithm>
 #include <cctype>
+// set — упорядоченное множество уникальных элементов, обычно реализованное деревом
 #include <set>
 #include <stdexcept>
 
 // ============================================================================
 //  Вспомогательные функции
 // ============================================================================
+// безымянное пространство имен: вспомогательные функции доступны в пределах этой единицы трансляции
 namespace {
 
+// создаем JSON-объект из списка пар ключ-значение; initializer_list позволяет передавать пары в фигурных скобках
 Json obj(std::initializer_list<std::pair<const char*, Json>> kv) {
     Json j = Json::object();
+    // p — константная ссылка на pair<const char*, Json>; first — ключ, second — значение
     for (const auto& p : kv) j[p.first] = p.second;
     return j;
 }
 
+// создаем JSON-массив из переданного списка значений
 Json arr(std::initializer_list<Json> items) {
     Json a = Json::array();
+    // перебор списка по константной ссылке, чтобы не копировать значения при переборе
     for (const auto& x : items) a.push(x);
     return a;
 }
 
+// создаем узел блока инструкций (compound-statement)
 Json compound(Json statements) {
     return obj({{"type", "compound-statement"}, {"statements", std::move(statements)}});
 }
 
+// если инструкции нет, заменяем null на пустой блок
 Json orEmpty(Json s) { return s.isNull() ? compound(Json::array()) : s; }
 
+// переводим строку в нижний регистр; строка передается по значению, поэтому исходник не меняется
 std::string lower(std::string s) {
+    // char& — ссылка на символ, чтобы менять каждый символ копии строки
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
 
+// получаем название типа JSON-узла из поля type
 std::string nodeType(const Json& n) {
     const Json* t = n.find("type");
+    // && проверяет условия слева направо; если t равен nullptr, разыменования не будет
     return (t && t->isString()) ? t->str() : std::string();
 }
 
 // Имя переменной из узла variable-reference ("$x" -> "x"); для констант — "".
+// получаем имя PHP-переменной, убирая начальный знак $
 std::string varNameOf(const Json& n) {
     const Json* v = n.find("variable-name");
     if (!v || !v->isString() || v->str().empty() || v->str()[0] != '$') return "";
@@ -47,12 +61,14 @@ std::string varNameOf(const Json& n) {
 
 // Может ли выражение стоять слева от присваивания / под ++ и --:
 // переменная, элемент массива-переменной, поле объекта, статическое свойство класса.
+// проверяем, можно ли изменить выражение, например при присваивании
 bool isAssignable(const Json& n) {
     std::string t = nodeType(n);
     if (t == "variable-reference") return !varNameOf(n).empty();  // константы менять нельзя
     if (t == "variable-variable") return true;                     // $$name = ...
     if (t == "index") {
         const Json* a = n.find("array-expression");
+        // рекурсивно проверяем накопленную цепочку индексов
         return a && isAssignable(*a);
     }
     if (t == "member-access") {
@@ -73,6 +89,7 @@ bool isAssignable(const Json& n) {
 }
 
 // Есть ли в цепочке индексаций пустой индекс $a[] (допустим только при записи).
+// рекурсивно проверяем, есть ли пустые квадратные скобки в индексах
 bool hasAppendIndex(const Json& n) {
     if (nodeType(n) != "index") return false;
     if (const Json* idx = n.find("indices"))
@@ -83,7 +100,9 @@ bool hasAppendIndex(const Json& n) {
 }
 
 // Константное выражение: то, что PHP разрешает в значениях по умолчанию, const и static.
+// рекурсивно проверяем, разрешены ли операции внутри константного выражения
 bool isConstExpr(const Json& n, bool allowNew) {
+    // у массива проверяем все элементы; у простого значения операция уже отсутствует
     if (n.kind() == Json::Kind::Array) {
         for (const auto& x : n.items())
             if (!isConstExpr(x, allowNew)) return false;
@@ -91,9 +110,11 @@ bool isConstExpr(const Json& n, bool allowNew) {
     }
     if (n.kind() != Json::Kind::Object) return true;
     std::string t = nodeType(n);
+    // static — множество создается один раз; set хранит уникальные ключи по порядку
     static const std::set<std::string> deny = {
         "function-call", "variable-variable", "type-cast", "instanceof", "error-suppression", "prefix-increment",
         "postfix-increment", "prefix-decrement", "postfix-decrement", "integer-quotient"};
+    // count для set возвращает 0 или 1; rfind с позицией 0 проверяет начало имени
     if (deny.count(t) || t.rfind("assignment", 0) == 0) return false;
     if (t == "variable-reference") return varNameOf(n).empty();  // константа — можно, переменная — нельзя
     if (t == "member-access") {
@@ -101,13 +122,16 @@ bool isConstExpr(const Json& n, bool allowNew) {
         return n.find("static") && m && m->isString() && (m->str().empty() || m->str()[0] != '$');  // Class::CONST
     }
     if (t == "dynamic-memory-allocation" && !allowNew) return false;
+    // members возвращает пары ключ-значение; рекурсивно проверяем значения
     for (const auto& kv : n.members())
         if (!isConstExpr(kv.second, allowNew)) return false;
     return true;
 }
 
 // Зарезервированные слова PHP не могут быть именами констант и функций.
+// проверяем, относится ли слово к зарезервированным словам PHP
 bool isReserved(const std::string& lw) {
+    // храним ключевые слова в set, потому что нужны проверка наличия и уникальность
     static const std::set<std::string> r = {
         "abstract", "and", "as", "break", "callable", "case", "catch", "class", "clone", "const", "continue",
         "declare", "default", "do", "echo", "else", "elseif", "enddeclare", "endfor", "endforeach", "endif",
@@ -118,28 +142,35 @@ bool isReserved(const std::string& lw) {
     return r.count(lw) != 0;
 }
 
+// проверяем, относится ли имя к суперглобальным переменным и аргументам PHP
 bool isSuperglobal(const std::string& n) {
+    // в отличие от map, здесь значения не нужны — проверяем только наличие имени
     static const std::set<std::string> s = {"GLOBALS", "_SERVER", "_GET",     "_POST", "_FILES", "_COOKIE",
                                             "_SESSION", "_REQUEST", "_ENV", "argv",  "argc"};
     return s.count(n) != 0;
 }
 
 // --- правила вывода типов ---
+// оба const: нельзя менять символы через указатель и нельзя менять сам указатель
 const char* const kIntOrReal = "integer|real";  // union-тип PHP 8: int|float
 
+// проверяем, относится ли тип к тем, с которыми здесь допустима арифметика
 bool isNumeric(const std::string& t) {
     return t == "integer" || t == "real" || t == "boolean" || t == "null" || t == kIntOrReal;
 }
 
 // Значение целочисленного литерала, если узел — литерал.
+// получаем целое число из узла литерала; результат записываем в v по ссылке
 bool intLiteral(const Json& n, long long& v) {
     const Json* ct = n.find("constant-type");
     const Json* cv = n.find("constant-value");
     if (!ct || !cv || !ct->isString() || ct->str() != "integer" || !cv->isInt()) return false;
+    // параметр-ссылка позволяет вернуть число через v, а bool сообщает об успехе
     v = cv->asInt();
     return true;
 }
 
+// определяем тип результата сложения, вычитания или умножения
 std::string arithType(const std::string& a, const std::string& b) {  // + - *
     if (!isNumeric(a) || !isNumeric(b)) return "mixed";
     if (a == "real" || b == "real") return "real";
@@ -148,6 +179,7 @@ std::string arithType(const std::string& a, const std::string& b) {  // + - *
 }
 
 // В PHP int / int даёт int, если делится нацело, иначе float.
+// определяем тип результата деления по типам и, если возможно, значениям операндов
 std::string divType(const Json& ln, const std::string& a, const Json& rn, const std::string& b) {
     if (!isNumeric(a) || !isNumeric(b)) return "mixed";
     if (a == "real" || b == "real") return "real";
@@ -157,6 +189,7 @@ std::string divType(const Json& ln, const std::string& a, const Json& rn, const 
 }
 
 // int ** int: int при неотрицательной степени, float при отрицательной.
+// определяем тип результата возведения в степень
 std::string powType(const std::string& a, const Json& rn, const std::string& b) {
     if (!isNumeric(a) || !isNumeric(b)) return "mixed";
     if (a == "real" || b == "real") return "real";
@@ -166,7 +199,9 @@ std::string powType(const std::string& a, const Json& rn, const std::string& b) 
 }
 
 // Совместимо ли значение по умолчанию (литерал) с объявленным типом — проверка, которую PHP делает при компиляции.
+// проверяем совместимость значения по умолчанию с типом параметра
 bool defaultCompatible(const std::string& declared, const std::string& value, bool implicitNull) {
+    // разбиваем union-тип (например integer|real) на отдельные части
     std::set<std::string> parts;
     std::size_t start = 0;
     while (true) {
@@ -175,6 +210,7 @@ bool defaultCompatible(const std::string& declared, const std::string& value, bo
         if (bar == std::string::npos) break;
         start = bar + 1;
     }
+    // лямбда с захватом по ссылке: делает проверку наличия типа в set parts
     auto has = [&](const char* p) { return parts.count(p) != 0; };
     if (has("mixed")) return true;
     if (value == "null") return implicitNull || has("null");
@@ -186,23 +222,30 @@ bool defaultCompatible(const std::string& declared, const std::string& value, bo
     return true;  // выражение сложнее литерала — не проверяем
 }
 
+// переводим названия типов из формата JSON в названия PHP
 std::string phpTypeName(const std::string& t) {
+    // map хранит пары ключ-значение, ключи упорядочены; поиск обычно O(log n)
     static const std::map<std::string, std::string> m = {{"integer", "int"}, {"real", "float"}, {"boolean", "bool"}};
+    // auto определяет тип std::map<std::string, std::string>::const_iterator
     auto it = m.find(t);
+    // end — позиция после последней пары; ->second обращается к значению найденной пары
     return it != m.end() ? it->second : t;
 }
 
+// определяем тип значения после ++ или --
 std::string incType(const std::string& t) {  // ++ / --
     if (t == "integer" || t == "real" || t == "string" || t == kIntOrReal) return t;
     if (t.empty() || t == "null") return "integer";
     return "mixed";
 }
+// объединяем два возможных типа; если они различаются, используем mixed
 std::string unify(const std::string& a, const std::string& b) {  // общий тип двух ветвей
     if (a.empty()) return b;
     if (b.empty()) return a;
     return a == b ? a : "mixed";
 }
 
+// приводим названия типов PHP к обозначениям нашей схемы JSON
 std::string mapPhpType(const std::string& t) {
     static const std::map<std::string, std::string> m = {
         {"int", "integer"},  {"integer", "integer"}, {"float", "real"},  {"double", "real"},
@@ -210,13 +253,16 @@ std::string mapPhpType(const std::string& t) {
         {"string", "string"}, {"array", "array"},    {"void", "void"},   {"mixed", "mixed"},
         {"null", "null"},    {"callable", "callable"}, {"iterable", "iterable"}, {"object", "object"},
         {"never", "never"}};
+    // ищем тип по ключу в нижнем регистре
     auto it = m.find(lower(t));
     return it != m.end() ? it->second : t;
 }
 
+// добавляем кодовую точку Unicode в виде байтов UTF-8
 void appendUtf8(std::string& out, unsigned long cp) {
     if (cp < 0x80) out += static_cast<char>(cp);
     else if (cp < 0x800) {
+        // битовые сдвиги и маски выделяют группы битов для байтов UTF-8
         out += static_cast<char>(0xC0 | (cp >> 6));
         out += static_cast<char>(0x80 | (cp & 0x3F));
     } else if (cp < 0x10000) {
@@ -231,9 +277,11 @@ void appendUtf8(std::string& out, unsigned long cp) {
     }
 }
 
+// проверяем, является ли символ шестнадцатеричной цифрой
 bool isHex(char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }
 
 // Escape-последовательность в строке "..." начиная с r[i] == '\\'. Возвращает новую позицию.
+// преобразуем escape-последовательность в символы и возвращаем позицию после нее
 std::size_t decodeEscape(const std::string& r, std::size_t i, std::string& out) {
     char e = r[i + 1];
     switch (e) {
@@ -250,8 +298,10 @@ std::size_t decodeEscape(const std::string& r, std::size_t i, std::string& out) 
             if (i + 2 < r.size() && r[i + 2] == '{') {  // \u{263A}
                 std::size_t k = r.find('}', i + 3);
                 std::string hex = k == std::string::npos ? "" : r.substr(i + 3, k - i - 3);
+                // all_of проверяет, что каждый символ шестнадцатеричный
                 if (hex.empty() || hex.size() > 6 || !std::all_of(hex.begin(), hex.end(), isHex))
                     throw std::runtime_error("invalid UTF-8 codepoint escape sequence");
+                // stoul переводит строку в unsigned long, 16 — основание системы счисления
                 unsigned long cp = std::stoul(hex, nullptr, 16);
                 if (cp > 0x10FFFF) throw std::runtime_error("invalid UTF-8 codepoint escape sequence: codepoint too large");
                 appendUtf8(out, cp);
@@ -263,6 +313,7 @@ std::size_t decodeEscape(const std::string& r, std::size_t i, std::string& out) 
                 std::size_t k = i + 2;
                 std::string h;
                 while (k < r.size() && h.size() < 2 && isHex(r[k])) h += r[k++];
+                // stoi переводит шестнадцатеричную строку в целое число
                 out += static_cast<char>(std::stoi(h, nullptr, 16));
                 return k;
             }
@@ -286,7 +337,9 @@ std::size_t decodeEscape(const std::string& r, std::size_t i, std::string& out) 
 }
 
 // Позиция '}', парной к '{' в r[i].
+// ищем закрывающую фигурную скобку с учетом вложенности и кавычек
 std::size_t matchBrace(const std::string& r, std::size_t i) {
+    // счетчик вложенности увеличиваем при { и уменьшаем при }
     int depth = 0;
     for (std::size_t k = i; k < r.size(); ++k) {
         char c = r[k];
@@ -302,7 +355,9 @@ std::size_t matchBrace(const std::string& r, std::size_t i) {
 }
 
 // Типы результатов известных встроенных функций PHP.
+// таблица встроенных функций PHP и предполагаемых типов результата
 const std::map<std::string, std::string>& builtinFunctions() {
+    // возвращаем ссылку на static const map, поэтому таблица не копируется и не уничтожается при выходе из функции
     static const std::map<std::string, std::string> m = {
         {"strlen", "integer"}, {"count", "integer"}, {"sizeof", "integer"}, {"intval", "integer"},
         {"floatval", "real"}, {"boolval", "boolean"}, {"strval", "string"}, {"abs", "mixed"},
@@ -336,7 +391,9 @@ const std::map<std::string, std::string>& builtinFunctions() {
 }
 
 // Типы встроенных констант (имена констант чувствительны к регистру).
+// таблица имен встроенных констант PHP и их типов
 const std::map<std::string, std::string>& builtinConstants() {
+    // const map — таблица после создания не меняется
     static const std::map<std::string, std::string> m = {
         {"PHP_EOL", "string"}, {"PHP_INT_MAX", "integer"}, {"PHP_INT_MIN", "integer"},
         {"PHP_INT_SIZE", "integer"}, {"PHP_FLOAT_EPSILON", "real"}, {"PHP_FLOAT_MAX", "real"},
@@ -353,53 +410,68 @@ const std::map<std::string, std::string>& builtinConstants() {
 // ============================================================================
 //  Работа с лексемами
 // ============================================================================
+// конструктор парсера: перемещаем токены, сохраняем настройки и гарантируем токен конца входа
 Parser::Parser(std::vector<Token> tokens, Options options) : toks_(std::move(tokens)), opt_(options) {
+    // Token{} — создание объекта со значениями полей по умолчанию
     if (toks_.empty() || toks_.back().kind != TokKind::End) toks_.push_back(Token{});
 }
 
+// смотрим токен на k позиций вперед, не выходя за пределы вектора
 const Token& Parser::peekTok(std::size_t k) const { return toks_[std::min(pos_ + k, toks_.size() - 1)]; }
 
+// переходим к следующему токену, не выходя за пределы вектора
 void Parser::advance() {
     if (pos_ + 1 < toks_.size()) ++pos_;
 }
 
+// проверяем, является ли токен оператором с указанным текстом
 bool Parser::isOp(const char* op, std::size_t k) const {
+    // ссылка на токен, чтобы не копировать его при проверке
     const Token& t = peekTok(k);
     return t.kind == TokKind::Op && t.text == op;
 }
 
+// проверяем ключевое слово без учета регистра
 bool Parser::isKw(const char* kw, std::size_t k) const {
     const Token& t = peekTok(k);
+    // PHP-ключевые слова не зависят от регистра
     return t.kind == TokKind::Ident && lower(t.text) == kw;  // ключевые слова PHP регистронезависимы
 }
 
+// если оператор совпал, переходим к следующему токену; иначе позиция не меняется
 bool Parser::acceptOp(const char* op) {
     if (!isOp(op)) return false;
     advance();
     return true;
 }
 
+// то же самое для ключевого слова
 bool Parser::acceptKw(const char* kw) {
     if (!isKw(kw)) return false;
     advance();
     return true;
 }
 
+// требуем конкретный оператор, иначе выбрасываем исключение
 void Parser::expectOp(const char* op) {
     if (!acceptOp(op)) error(std::string("expected '") + op + "'");
 }
 
+// требуем конкретное ключевое слово, иначе ошибка
 void Parser::expectKw(const char* kw) {
     if (!acceptKw(kw)) error(std::string("expected '") + kw + "'");
 }
 
+// проверяем, что инструкция заканчивается точкой с запятой
 void Parser::endStatement() {
     if (acceptOp(";")) return;  // закрывающий ?> лексер тоже превращает в ';'
     error("expected ';'");
 }
 
+// формируем сообщение об ошибке с номером строки, столбца и найденным токеном
 void Parser::error(const std::string& msg) const {
     const Token& t = cur();
+    // switch выбирает, как показать неожиданный токен в сообщении
     std::string found;
     switch (t.kind) {
         case TokKind::End: found = "end of file"; break;
@@ -416,19 +488,24 @@ void Parser::error(const std::string& msg) const {
 // ============================================================================
 //  Типы и таблица символов
 // ============================================================================
+// превращаем название типа в JSON-узел типа или обычную строку в режиме shortTypes
 Json Parser::typeNode(const std::string& t0) const {
     std::string t = t0.empty() ? "mixed" : t0;
+    // флаг из Options переключает представление типа в JSON
     if (opt_.shortTypes) return Json(t);
     static const std::set<std::string> builtin = {"integer", "real",  "string",   "boolean",  "null",  "array",
                                                   "mixed",   "void",  "object",   "callable", "never", "iterable"};
+    // npos означает, что символ | не найден
     if (builtin.count(t) || t.find('|') != std::string::npos)
         return obj({{"type", "builtin-type"}, {"type-value", t}});
     return obj({{"type", "named-type"}, {"name", t}});  // расширение схемы: ссылка на класс по имени
 }
 
 // Тип в объявлении: int, ?string, int|float, \Foo, self ...
+// разбираем объявленные типы PHP, в том числе nullable, объединения и пересечения
 std::string Parser::parseTypeHint() {
     std::vector<std::string> parts;
+    // ? перед типом означает, что значение может быть null
     bool nullable = acceptOp("?");
     while (true) {
         if (acceptOp("(")) {  // DNF-тип (A&B)|null — упрощаем до object
@@ -452,19 +529,23 @@ std::string Parser::parseTypeHint() {
         }
         break;
     }
+    // std::find ищет элемент между begin() и end()
     for (const char* standalone : {"void", "never", "mixed"})
         if (std::find(parts.begin(), parts.end(), standalone) != parts.end() && (nullable || parts.size() > 1))
             error(std::string(standalone) + " can only be used as a standalone type");
     if (nullable) parts.push_back("null");
     std::string r;
+    // собираем части типа через |, например integer|real
     for (const auto& p : parts) r += (r.empty() ? "" : "|") + p;
     return r;
 }
 
+// определяем настоящее имя класса для self, static и parent
 std::string Parser::resolveClass(const std::string& name) const {
     std::string ln = lower(name);
     if (ln == "self" || ln == "static") return currentClass_.empty() ? name : currentClass_;
     if (ln == "parent") {
+        // find возвращает итератор; если ключ не найден, получаем end()
         auto it = classes_.find(lower(currentClass_));
         return (it != classes_.end() && !it->second.parent.empty()) ? it->second.parent : name;
     }
@@ -472,11 +553,15 @@ std::string Parser::resolveClass(const std::string& name) const {
 }
 
 // which: 0 — свойство, 1 — метод, 2 — константа класса. Поиск идёт вверх по цепочке наследования.
+// ищем тип поля, метода или константы в классе и его родительских классах
 std::string Parser::lookupMember(std::string cls, const std::string& name, int which) const {
+    // ограничиваем число переходов по цепочке наследования
     for (int guard = 0; guard < 32 && !cls.empty(); ++guard) {
         auto it = classes_.find(lower(cls));
         if (it == classes_.end()) break;
+        // const auto& m — ссылка на одну из трех map, лишняя таблица не копируется
         const auto& m = which == 0 ? it->second.props : which == 1 ? it->second.methods : it->second.consts;
+        // first у итератора — ключ, second — значение
         auto f = m.find(which == 1 ? lower(name) : name);
         if (f != m.end()) return f->second;
         cls = it->second.parent;
@@ -484,18 +569,22 @@ std::string Parser::lookupMember(std::string cls, const std::string& name, int w
     return "mixed";
 }
 
+// проверяем, является ли узел обращением к переменной $this
 static bool isThis(const Json& n) { return nodeType(n) == "variable-reference" && varNameOf(n) == "this"; }
 
+// ищем тип результата функции: сначала среди пользовательских, затем среди встроенных
 std::string Parser::functionType(const std::string& lname0) const {
     std::string lname = lname0;
     std::size_t slash = lname.rfind('\\');
     if (slash != std::string::npos) lname = lname.substr(slash + 1);
+    // сначала смотрим пользовательские функции
     auto it = funcTypes_.find(lname);
     if (it != funcTypes_.end()) return it->second;
     auto b = builtinFunctions().find(lname);
     return b != builtinFunctions().end() ? b->second : "mixed";
 }
 
+// создаем узел использования переменной, определяем ее тип через таблицу символов
 Parser::Expr Parser::varRef(const std::string& name) {
     std::string type;
     if (name == "this" && !currentClass_.empty()) {
@@ -503,15 +592,18 @@ Parser::Expr Parser::varRef(const std::string& name) {
     } else if (isSuperglobal(name)) {
         type = name == "argc" ? "integer" : "array";
     } else {
+        // scope() возвращает ссылку на текущую область, поэтому изменения попадут в scopes_
         Scope& s = scope();
         auto it = s.vars.find(name);
         if (it == s.vars.end()) {  // первое появление — неявное объявление
+            // при первом использовании сохраняем пустую информацию о переменной и ее порядок
             s.vars[name] = VarInfo{};
             s.order.push_back(name);
         } else {
             type = it->second.type;
         }
     }
+    // если тип не определен, используем mixed
     if (type.empty()) type = "mixed";
     return {obj({{"type", "variable-reference"},
                  {"variable-name", "$" + name},
@@ -521,6 +613,7 @@ Parser::Expr Parser::varRef(const std::string& name) {
 }
 
 // Константа представляется как variable-reference на константу из constant-section.
+// создаем узел обращения к константе и находим ее тип
 Parser::Expr Parser::constRef(const std::string& name) {
     std::string type = "mixed";
     auto it = constTypes_.find(name);
@@ -536,6 +629,7 @@ Parser::Expr Parser::constRef(const std::string& name) {
             type};
 }
 
+// обновляем текущий и общий тип переменной в таблице символов
 void Parser::setVarType(const std::string& name, const std::string& t) {
     if (name.empty() || name == "this" || isSuperglobal(name)) return;
     Scope& s = scope();
@@ -545,13 +639,16 @@ void Parser::setVarType(const std::string& name, const std::string& t) {
         s.order.push_back(name);
         it = s.vars.find(name);
     }
+    // current type может изменяться после каждого присваивания, declType учитывает все присваивания
     it->second.type = t;
     it->second.declType = unify(it->second.declType, t);
 }
 
 // Помечает выражение как изменяемое (стоящее слева от присваивания, под ++ и т. п.).
+// помечаем переменную или основание индексации как lvalue (назначение записи)
 void Parser::markLvalue(Json& n) {
     std::string t = nodeType(n);
+    // lvalue — здесь значение, в которое записывают; rvalue — значение, которое читают
     if (t == "variable-reference") n["variable-usage"] = "lvalue";
     else if (t == "index") {
         if (Json* a = n.find("array-expression")) markLvalue(*a);
@@ -559,11 +656,13 @@ void Parser::markLvalue(Json& n) {
 }
 
 // После присваивания обновляет тип переменной в таблице символов и в самом узле.
+// после присваивания обновляем тип переменной и описание ее типа в узле
 void Parser::updateTargetType(Json& n, const std::string& t) {
     std::string nt = nodeType(n);
     if (nt == "variable-reference") {
         std::string v = varNameOf(n);
         if (v.empty() || v == "this" || isSuperglobal(v)) return;
+        // сохраняем новый тип и в таблице, и в JSON-узле
         setVarType(v, t);
         n["variable-type"] = typeNode(t);
     } else if (nt == "index") {
@@ -572,6 +671,7 @@ void Parser::updateTargetType(Json& n, const std::string& t) {
         if (!root || nodeType(*root) != "variable-reference") return;
         std::string v = varNameOf(*root);
         if (v.empty() || v == "this" || isSuperglobal(v)) return;
+        // ищем переменную по имени в таблице текущей области
         auto it = scope().vars.find(v);
         std::string curT = it != scope().vars.end() ? it->second.type : "";
         if (curT.empty() || curT == "null") {  // $a[] = 1 на неинициализированной переменной создаёт массив
@@ -583,7 +683,9 @@ void Parser::updateTargetType(Json& n, const std::string& t) {
 
 // Предварительный проход: собираем объявленные типы результатов функций и методов,
 // чтобы вызовы до объявления (в PHP функции "всплывают") тоже получили тип.
+// первый проход по токенам: узнаем объявленные типы результатов до основного разбора
 void Parser::prescan() {
+    // вектор пар используется как стек классов и уровней вложенности
     std::vector<std::pair<std::string, int>> classStack;
     std::string pendingClass;
     int depth = 0;
@@ -605,12 +707,14 @@ void Parser::prescan() {
         if (t.kind != TokKind::Ident) continue;
         std::string lw = lower(t.text);
         bool afterColons = k > 0 && toks_[k - 1].kind == TokKind::Op && toks_[k - 1].text == "::";
+        // запоминаем имя класса или интерфейса для определения контекста
         if ((lw == "class" || lw == "interface") && !afterColons && k + 1 < toks_.size() &&
             toks_[k + 1].kind == TokKind::Ident) {
             pendingClass = toks_[k + 1].text;
             continue;
         }
         if (lw != "function") continue;
+        // за словом function ищем имя функции, затем ее параметры
         std::size_t j = k + 1;
         if (j < toks_.size() && toks_[j].kind == TokKind::Op && toks_[j].text == "&") ++j;
         if (j >= toks_.size() || toks_[j].kind != TokKind::Ident) continue;
@@ -629,6 +733,7 @@ void Parser::prescan() {
         currentClass_ = classStack.empty() ? "" : classStack.back().first;
         pos_ = j + 2;
         try {
+            // временно меняем позицию и контекст класса, чтобы прочитать тип результата
             std::string rt = parseTypeHint();
             if (classStack.empty()) funcTypes_[name] = rt;
             else classes_[lower(classStack.back().first)].methods[name] = rt;
@@ -643,6 +748,7 @@ void Parser::prescan() {
 // ============================================================================
 //  Построители узлов
 // ============================================================================
+// создаем JSON-узел объявления переменной с типом и начальным значением
 Json Parser::declarator(const std::string& name, const std::string& type, Json init, bool ref) const {
     return obj({{"type", "declarator"},
                 {"variable-type", typeNode(type)},
@@ -652,20 +758,25 @@ Json Parser::declarator(const std::string& name, const std::string& type, Json i
                 {"constructor-arguments", std::move(init)}});
 }
 
+// создаем узел константного литерала, например числа или строки
 Json Parser::literal(const char* ctype, Json value) const {
     return obj({{"type", "literal-constant"}, {"constant-type", ctype}, {"constant-value", std::move(value)}});
 }
 
+// строим узел вызова функции из имени, аргументов и типа результата
 Parser::Expr Parser::callNode(const std::string& name, const std::vector<Expr>& args, const std::string& type) const {
     Json a = Json::array();
+    // из каждого Expr берем только JSON-узел аргумента
     for (const auto& e : args) a.push(e.node);
     return {obj({{"type", "function-call"}, {"function-name", name}, {"result-type", typeNode(type)}, {"arguments", a}}),
             type};
 }
 
+// собираем все секции подпрограммы, проверяем метки goto и добавляем ее тело
 Json Parser::finishSubroutine(const std::string& name, const std::string& rtype, Json args, Json body) {
     Scope& s = scope();
     // goto может ссылаться на метку, объявленную ниже, поэтому проверяем в конце подпрограммы
+    // first в паре goto — имя метки, second — токен с позицией
     for (const auto& g : s.gotos)
         if (!s.labels.count(g.first))
             throw std::runtime_error("line " + std::to_string(g.second.line) + ":" + std::to_string(g.second.col) +
@@ -674,6 +785,7 @@ Json Parser::finishSubroutine(const std::string& name, const std::string& rtype,
     for (const auto& d : s.explicitVars.items()) vars.push(d);
     Json decls = Json::array();
     for (const auto& v : s.order) {
+        // vars имеет тип map<string, VarInfo>, по имени получаем сведения о переменной
         const VarInfo& info = s.vars[v];
         if (info.explicitDecl) continue;
         decls.push(declarator("$" + v, info.declType.empty() ? "mixed" : info.declType, Json::array()));
@@ -699,6 +811,7 @@ Json Parser::finishSubroutine(const std::string& name, const std::string& rtype,
                 {"subroutine-body", std::move(body)}});
 }
 
+// если в константном выражении найдена недопустимая операция, сообщаем об ошибке
 void Parser::requireConstExpr(const Expr& e, const Token& at, bool allowNew) const {
     if (!isConstExpr(e.node, allowNew))
         throw std::runtime_error("line " + std::to_string(at.line) + ":" + std::to_string(at.col) +
@@ -708,13 +821,17 @@ void Parser::requireConstExpr(const Expr& e, const Token& at, bool allowNew) con
 // ============================================================================
 //  Программа
 // ============================================================================
+// основной метод парсера: собираем программу в один JSON-узел main
 Json Parser::parseProgram() {
+    // сначала собираем информацию о типах функций
     prescan();
     Scope mainScope;
     mainScope.name = "main";
     mainScope.isMain = true;
+    // push_back добавляет область в конец вектора; используется как стек
     scopes_.push_back(std::move(mainScope));
     Json st = Json::array();
+    // пока не дошли до токена End, разбираем инструкции одну за другой
     while (cur().kind != TokKind::End) {
         Json s = parseStatement();
         if (!s.isNull()) st.push(s);
@@ -722,6 +839,7 @@ Json Parser::parseProgram() {
     // Весь скрипт оформляется как подпрограмма main: глобальные переменные, функции и классы
     // попадают в её секции, а операторы верхнего уровня — в её тело.
     Json result = finishSubroutine("main", "void", Json::array(), compound(st));
+    // удаляем текущую область видимости со стека
     scopes_.pop_back();
     return result;
 }
@@ -732,7 +850,9 @@ Json Parser::parseProgram() {
 // Уровни приоритета (от низшего к высшему):
 //   or < xor < and < присваивание < ?: < ?? < || < && < | < ^ < & < == != === <=> < < <= > >=
 //   < . < << >> < + - < * / % < instanceof < ! ~ - + ++ -- (cast) @ < ** < [] -> :: ()
+// разбираем логическое or; операнды разбираются на следующем уровне приоритета
 Parser::Expr Parser::parseExpr() {
+    // сначала разбираем выражение с более высоким приоритетом
     Expr l = parseKeywordXor();
     while (acceptKw("or")) {
         Expr r = parseKeywordXor();
@@ -741,6 +861,7 @@ Parser::Expr Parser::parseExpr() {
     return l;
 }
 
+// разбираем логическое xor
 Parser::Expr Parser::parseKeywordXor() {
     Expr l = parseKeywordAnd();
     while (acceptKw("xor")) {
@@ -750,6 +871,7 @@ Parser::Expr Parser::parseKeywordXor() {
     return l;
 }
 
+// разбираем логическое and
 Parser::Expr Parser::parseKeywordAnd() {
     Expr l = parseTernary();
     while (acceptKw("and")) {
@@ -759,7 +881,9 @@ Parser::Expr Parser::parseKeywordAnd() {
     return l;
 }
 
+// разбираем условный оператор ?: и определяем общий тип двух ветвей
 Parser::Expr Parser::parseTernary() {
+    // условие тернарного выражения
     Expr c = parseBinary(1);
     bool first = true, prevShort = false;
     while (isOp("?")) {
@@ -774,6 +898,7 @@ Parser::Expr Parser::parseTernary() {
         else t = parseTernary();
         expectOp(":");
         Expr f = parseBinary(1);
+        // у двух ветвей может отличаться тип, тогда объединяем их
         std::string rt = unify(t.type, f.type);
         c = {obj({{"type", "conditional-expression"},
                   {"result-type", typeNode(rt)},
@@ -786,7 +911,9 @@ Parser::Expr Parser::parseTernary() {
 }
 
 // Бинарные операции — метод "восхождения по приоритетам" (precedence climbing).
+// разбираем бинарные операции с учетом приоритета и ассоциативности
 Parser::Expr Parser::parseBinary(int minPrec) {
+    // map: оператор -> приоритет. Чем больше число, тем сильнее связывает операция
     static const std::map<std::string, int> table = {
         {"??", 1}, {"||", 2}, {"&&", 3}, {"|", 4}, {"^", 5}, {"&", 6},
         {"==", 7}, {"!=", 7}, {"===", 7}, {"!==", 7}, {"<=>", 7},
@@ -801,6 +928,7 @@ Parser::Expr Parser::parseBinary(int minPrec) {
             op = "instanceof";
             prec = 13;
         } else if (cur().kind == TokKind::Op) {
+            // auto it имеет тип константного итератора map<string, int>
             auto it = table.find(cur().text);
             if (it == table.end()) break;
             op = it->first;
@@ -808,6 +936,7 @@ Parser::Expr Parser::parseBinary(int minPrec) {
         } else {
             break;
         }
+        // если приоритет ниже требуемого, отдаём уже разобранную левую часть
         if (prec < minPrec) break;
         // == != === <=> и < <= > >= неассоциативны: a < b < c — ошибка в PHP
         if ((prec == 7 || prec == 8) && lastPrec == prec) error("comparison operators cannot be chained");
@@ -819,7 +948,9 @@ Parser::Expr Parser::parseBinary(int minPrec) {
                     "boolean"};
             continue;
         }
+        // ?? правоассоциативен, остальные операции здесь разбираются слева направо
         bool rightAssoc = (op == "??");
+        // рекурсивно разбираем правый операнд с нужным минимальным приоритетом
         Expr rhs = parseBinary(rightAssoc ? prec : prec + 1);
         left = makeBinary(op, left, rhs);
     }
@@ -827,6 +958,7 @@ Parser::Expr Parser::parseBinary(int minPrec) {
 }
 
 // Правая часть instanceof: имя класса или выражение.
+// разбираем правую часть instanceof: класс или выражение
 Json Parser::parseClassRef() {
     if (cur().kind == TokKind::Ident) {
         Json r = typeNode(resolveClass(cur().text));
@@ -836,7 +968,9 @@ Json Parser::parseClassRef() {
     return parseUnary().node;
 }
 
+// по знаку бинарной операции выбираем вид JSON-узла и тип результата
 Parser::Expr Parser::makeBinary(const std::string& op, const Expr& l, const Expr& r) {
+    // несколько лямбд помогают не повторять одинаковое построение узлов
     // Узлы с "result-type": тип  — тип выводится и печатается узлом типа;
     // узлы, где в схеме тип задан конкретной строкой ("boolean", "int", "string"), — печатаем её буквально.
     auto arith = [&](const char* name, const std::string& t) {
@@ -881,8 +1015,11 @@ Parser::Expr Parser::makeBinary(const std::string& op, const Expr& l, const Expr
     throw std::logic_error("unknown binary operator " + op);
 }
 
+// разбираем операции над одним операндом: !, ~, знаки, ++, --, приведение типа
 Parser::Expr Parser::parseUnary() {
+    // RAII: деструктор guard уменьшает глубину при выходе из функции, даже при исключении
     DepthGuard guard(*this);
+    // [&] — захват используемых внешних переменных по ссылке, auto — тип лямбды
     auto unary = [&](const char* name, Json rt, const Expr& a, const std::string& t) {
         return Expr{obj({{"type", name}, {"result-type", std::move(rt)}, {"argument", a.node}}), t};
     };
@@ -923,9 +1060,11 @@ Parser::Expr Parser::parseUnary() {
         advance();
         Expr a;
         {
+            // ScopedSet временно разрешает запись; при выходе из блока значение восстанавливается
             ScopedSet<bool> w(writeContext_, true);  // ++$a[] допустимо
             a = parseUnary();
         }
+        // проверяем, что у ++ или -- допустимая изменяемая цель
         if (!isAssignable(a.node)) error("variable expected after ++/--");
         std::string t = incType(a.type);
         markLvalue(a.node);
@@ -953,7 +1092,9 @@ Parser::Expr Parser::parseUnary() {
     return parsePow();
 }
 
+// разбираем возведение в степень; степень разбирается рекурсивно
 Parser::Expr Parser::parsePow() {
+    // сначала разбираем основание степени
     Expr base = parsePostfix();
     if (acceptOp("**")) {
         Expr e = parseUnary();  // правоассоциативно: 2 ** 3 ** 2 == 2 ** (3 ** 2); допускает 2 ** -1
@@ -963,7 +1104,9 @@ Parser::Expr Parser::parsePow() {
     return base;
 }
 
+// после основного выражения разбираем индексы, вызовы, свойства, ++/-- и присваивание
 Parser::Expr Parser::parsePostfix(bool allowAssign) {
+    // сначала получаем базовое выражение, а дальше добавляем операции вокруг него
     Expr e = parsePrimary();
     while (true) {
         if (isOp("[")) {  // индексация; $a[1][2] сворачивается в один узел с indices [1, 2]
@@ -972,6 +1115,7 @@ Parser::Expr Parser::parsePostfix(bool allowAssign) {
             if (!isOp("]")) idx = parseExpr().node;
             expectOp("]");
             std::string et = e.type == "string" ? "string" : "mixed";
+            // цепочку индексаций собираем в один узел с массивом indices
             if (nodeType(e.node) == "index") {
                 e.node["indices"].push(idx);
                 e.node["result-type"] = typeNode(et);
@@ -992,6 +1136,7 @@ Parser::Expr Parser::parsePostfix(bool allowAssign) {
             else error("member name expected");
             advance();
             if (isOp("(")) {  // вызов метода
+                // для вызова метода определяем тип по классу объекта
                 std::vector<Expr> args = parseArgs();
                 std::string t = lookupMember(e.type, m, 1);
                 Expr c = callNode(m, args, t);
@@ -1038,6 +1183,7 @@ Parser::Expr Parser::parsePostfix(bool allowAssign) {
         }
     }
     // Присваивание: его левая часть — "переменная" (variable, $a[..], $o->x), правая — выражение.
+    // set удобно использовать для проверки того, входит ли оператор в список присваиваний
     static const std::set<std::string> assignOps = {"=",  "+=", "-=", "*=", "/=", "%=",  "**=",
                                                     ".=", "?\?=", "&=", "|=", "^=", "<<=", ">>="};
     if (allowAssign && cur().kind == TokKind::Op && assignOps.count(cur().text)) {
@@ -1050,6 +1196,7 @@ Parser::Expr Parser::parsePostfix(bool allowAssign) {
     return e;
 }
 
+// разбираем присваивание, проверяем цель записи и определяем новый тип
 Parser::Expr Parser::parseAssignment(Expr target) {
     std::string op = cur().text;
     if (op == "=" && isThis(target.node)) error("cannot re-assign $this");
@@ -1059,6 +1206,7 @@ Parser::Expr Parser::parseAssignment(Expr target) {
     Token rhsTok = cur();
     Expr rhs;
     {
+        // временно меняем контекст записи для присваивания по ссылке
         ScopedSet<bool> w(writeContext_, byRef);  // $r = &$a[] допустимо
         // справа от =& — переменная: $x =& $i + 1  ==  ($x =& $i) + 1
         rhs = byRef ? parsePostfix(/*allowAssign=*/false) : parseTernary();
@@ -1069,6 +1217,7 @@ Parser::Expr Parser::parseAssignment(Expr target) {
             throw std::runtime_error("line " + std::to_string(rhsTok.line) + ":" + std::to_string(rhsTok.col) +
                                      ": only variables can be assigned by reference");
     }
+    // константная ссылка на прежний тип цели, чтобы не копировать строку
     const std::string& old = target.type;
     std::string t;
     if (op == "=") t = rhs.type;
@@ -1079,9 +1228,11 @@ Parser::Expr Parser::parseAssignment(Expr target) {
     else if (op == ".=") t = "string";
     else if (op == "?\?=") t = unify(old == "null" ? "" : old, rhs.type);
     else t = "integer";  // побитовые
+    // помечаем цель записи и обновляем тип переменной
     markLvalue(target.node);
     updateTargetType(target.node, t);
 
+    // map связывает оператор PHP с названием узла JSON
     static const std::map<std::string, std::string> names = {
         {"=", "assignment"}, {"+=", "assignment-sum"}, {"-=", "assignment-difference"},
         {"*=", "assignment-product"}, {"/=", "assignment-quotient"}, {"%=", "assignment-modulo"},
@@ -1089,6 +1240,7 @@ Parser::Expr Parser::parseAssignment(Expr target) {
         {"?\?=", "assignment-null-coalescing"}, {"&=", "assignment-bitwise-and"}, {"|=", "assignment-bitwise-or"},
         {"^=", "assignment-bitwise-xor"}, {"<<=", "assignment-bitwise-shift-left"},
         {">>=", "assignment-arithmetic-bitwise-shift-right"}};
+    // at возвращает ссылку на значение по ключу; при отсутствии ключа выбрасывает исключение
     const std::string& name = names.at(op);
     Json node;
     if (op == "&=" || op == "|=" || op == "^=") {
@@ -1104,8 +1256,10 @@ Parser::Expr Parser::parseAssignment(Expr target) {
     return {node, t};
 }
 
+// разбираем первичное выражение: литерал, переменную, скобки, имя или специальное слово
 Parser::Expr Parser::parsePrimary() {
     Token t = cur();
+    // switch выбирает обработку в зависимости от вида текущего токена
     switch (t.kind) {
         case TokKind::Variable:
             advance();
@@ -1121,6 +1275,7 @@ Parser::Expr Parser::parsePrimary() {
             return {literal("string", t.text), "string"};
         case TokKind::Template:
             advance();
+            // ошибку внутри строки дополняем позицией токена
             try {
                 return parseTemplate(t.text);
             } catch (const std::runtime_error& e) {
@@ -1211,6 +1366,7 @@ Parser::Expr Parser::parsePrimary() {
             if (isOp("::")) return parseStaticAccess(name);
             static const std::set<std::string> classWords = {"static", "self", "parent", "array"};
             static const std::set<std::string> callOnly = {"isset", "empty", "unset", "eval"};
+            // count проверяет вхождение слова в set
             if (isReserved(lw) || classWords.count(lw) || (callOnly.count(lw) && !isOp("("))) {
                 --pos_;  // чтобы сообщение указывало на само слово
                 error("unexpected keyword");
@@ -1224,8 +1380,10 @@ Parser::Expr Parser::parsePrimary() {
     error("expression expected");
 }
 
+// разбираем вызов функции по имени и определяем тип результата
 Parser::Expr Parser::makeCall(const std::string& name) {
     std::vector<Expr> args = parseArgs();
+    // имя PHP-функции для поиска приводим к нижнему регистру
     std::string lw = lower(name);
     if (lw == "unset")
         for (const auto& a : args)
@@ -1240,9 +1398,11 @@ Parser::Expr Parser::makeCall(const std::string& name) {
     return callNode(name, args, functionType(lw));
 }
 
+// разбираем аргументы между круглыми скобками, включая именованные и распакованные
 std::vector<Parser::Expr> Parser::parseArgs() {
     expectOp("(");
     std::vector<Expr> args;
+    // пока нет закрывающей скобки, собираем следующий аргумент
     while (!isOp(")")) {
         if (acceptOp("...")) {
             if (isOp(")")) error("first-class callable syntax is not supported");
@@ -1263,7 +1423,9 @@ std::vector<Parser::Expr> Parser::parseArgs() {
     return args;
 }
 
+// разбираем массив, его элементы, ключи и значения
 Parser::Expr Parser::parseArrayLiteral(const char* close) {
+    // элементы массива храним в JSON-массиве
     Json elems = Json::array();
     while (!isOp(close)) {
         if (acceptOp("...")) {
@@ -1292,9 +1454,11 @@ Parser::Expr Parser::parseArrayLiteral(const char* close) {
 }
 
 // new Class(args) -> выделение динамической памяти под скаляр с вызовом конструктора
+// разбираем PHP-операцию new и строим JSON-описание создания объекта
 Parser::Expr Parser::parseNew() {
     advance();  // new
     std::string cls;
+    // classExpr хранит описание вычисляемого имени класса, если имя не простое
     Json classExpr;
     if (cur().kind == TokKind::Ident) {
         if (lower(cur().text) == "class") error("anonymous classes are not supported");
@@ -1325,9 +1489,11 @@ Parser::Expr Parser::parseNew() {
 
 // Class::CONST, Class::$prop, Class::method(), Class::class.
 // Слева от :: может стоять и выражение ($obj::CONST, Suit::Hearts::X) — тогда classExpr != nullptr.
+// разбираем доступ через :: к статическим полям, методам и константам
 Parser::Expr Parser::parseStaticAccess(const std::string& cls, const Json* classExpr) {
     expectOp("::");
     std::string rc = resolveClass(cls);
+    // тернарный оператор выбирает имя ключа в зависимости от наличия classExpr
     const char* ownerKey = classExpr ? "class-expression" : "class-name";
     Json owner = classExpr ? *classExpr : Json(cls);
     if (acceptKw("class")) {
@@ -1375,9 +1541,11 @@ Parser::Expr Parser::parseStaticAccess(const std::string& cls, const Json* class
 }
 
 // Строка "..." с подстановками превращается в цепочку сцеплений строк.
+// разбираем шаблон строки на обычный текст и подстановки переменных
 Parser::Expr Parser::parseTemplate(const std::string& raw) {
     std::vector<Expr> parts;
     std::string lit;
+    // лямбда flush сохраняет накопившийся обычный текст как отдельный литерал
     auto flush = [&] {
         if (!lit.empty()) {
             parts.push_back({literal("string", lit), "string"});
@@ -1401,8 +1569,10 @@ Parser::Expr Parser::parseTemplate(const std::string& raw) {
                 std::size_t k = raw.find(']', j);
                 if (k == std::string::npos) throw std::runtime_error("unterminated array index in string interpolation");
                 std::string key = raw.substr(j + 1, k - j - 1);
+                // [] — лямбда без захвата, все нужные данные получает через аргументы
                 auto allIdent = [](const std::string& w, std::size_t from) {
                     if (w.size() <= from || !isIdentStart(w[from])) return false;
+                    // all_of проверяет допустимость каждого символа от указанной позиции
                     return std::all_of(w.begin() + static_cast<std::ptrdiff_t>(from), w.end(), isIdentChar);
                 };
                 std::size_t d0 = (!key.empty() && key[0] == '-') ? 1 : 0;
@@ -1479,6 +1649,7 @@ Parser::Expr Parser::parseTemplate(const std::string& raw) {
         // "$x" — это преобразование $x в строку
         return {obj({{"type", "type-cast"}, {"result-type", typeNode("string")}, {"argument", parts[0].node}}), "string"};
     }
+    // соединяем отдельные части строки последовательной конкатенацией
     Expr acc = parts[0];
     for (std::size_t k = 1; k < parts.size(); ++k)
         acc = {obj({{"type", "string-concatenation"}, {"result-type", "string"}, {"left", acc.node}, {"right", parts[k].node}}),
@@ -1487,11 +1658,14 @@ Parser::Expr Parser::parseTemplate(const std::string& raw) {
 }
 
 // Разбор выражения из {$...} внутри строки: отдельный лексер, тот же парсер и та же таблица символов.
+// временно подставляем токены вложенного выражения в парсер, затем восстанавливаем исходные
 Parser::Expr Parser::parseSubExpression(const std::string& src, bool variableOnly) {
     Lexer lx(src, true);
     std::vector<Token> sub = lx.tokenize();
+    // swap меняет местами векторы, чтобы временно разбирать только токены подстановки
     std::swap(toks_, sub);
     std::size_t savedPos = pos_;
+    // начинаем разбор вложенного выражения с первого токена
     pos_ = 0;
     Expr e;
     try {
@@ -1520,11 +1694,13 @@ Parser::Expr Parser::parseSubExpression(const std::string& src, bool variableOnl
         throw;
     }
     std::swap(toks_, sub);
+    // после разбора восстанавливаем первоначальный список токенов
     pos_ = savedPos;
     return e;
 }
 
 // Список выражений через запятую (заголовок for) -> операция "последование".
+// разбираем список выражений через запятую, например в заголовке for
 Json Parser::parseExprList(const char* closer) {
     if (isOp(closer)) return Json();
     Expr e = parseExpr();
@@ -1538,7 +1714,9 @@ Json Parser::parseExprList(const char* closer) {
 // ============================================================================
 //  Операторы
 // ============================================================================
+// по текущему токену выбираем соответствующий метод разбора инструкции
 Json Parser::parseStatement() {
+    // объект DepthGuard контролирует рекурсивные вызовы parseStatement
     DepthGuard guard(*this);
     const Token& t = cur();
     if (t.kind == TokKind::InlineHtml) {  // HTML вне тегов == echo "..."
@@ -1555,6 +1733,7 @@ Json Parser::parseStatement() {
         }
     }
     if (t.kind == TokKind::Ident) {
+        // выбираем метод по ключевому слову в нижнем регистре
         std::string kw = lower(t.text);
         if (isOp(":", 1) && kw != "else" && kw != "default" && kw != "case") return parseLabel();
         if (kw == "if") return parseIf();
@@ -1572,6 +1751,7 @@ Json Parser::parseStatement() {
         if (kw == "goto") return parseGoto();
         if (kw == "define" && isOp("(", 1) && peekTok(2).kind == TokKind::String && isOp(",", 3)) return parseDefine();
         if (kw == "function" && (peekTok(1).kind == TokKind::Ident || (isOp("&", 1) && peekTok(2).kind == TokKind::Ident))) {
+            // объявления функций сохраняем отдельно от обычных инструкций
             Json f = parseFunctionDecl(nullptr);
             scope().subroutines.push(f);
             return Json();
@@ -1612,14 +1792,17 @@ Json Parser::parseStatement() {
             return Json();
         }
     }
+    // если специальной инструкции нет, пытаемся разобрать выражение
     Expr e = parseExpr();
     endStatement();
     return obj({{"type", "expression-statement"}, {"expression", e.node}});
 }
 
+// разбираем блок между фигурными скобками до закрывающей скобки
 Json Parser::parseBlock() {
     expectOp("{");
     Json st = Json::array();
+    // читаем инструкции, пока не встретили закрывающую скобку
     while (!isOp("}")) {
         if (cur().kind == TokKind::End) error("expected '}'");
         Json s = parseStatement();
@@ -1630,11 +1813,13 @@ Json Parser::parseBlock() {
 }
 
 // Для альтернативного синтаксиса: if (...): ... endif;
+// разбираем последовательность инструкций до одного из заданных ключевых слов
 Json Parser::parseStatementsUntil(std::initializer_list<const char*> stops) {
     Json st = Json::array();
     while (true) {
         if (cur().kind == TokKind::End) error("unexpected end of file");
         bool stop = false;
+        // проверяем каждое стоп-слово из initializer_list
         for (const char* k : stops)
             if (isKw(k)) stop = true;
         if (stop) break;
@@ -1644,11 +1829,13 @@ Json Parser::parseStatementsUntil(std::initializer_list<const char*> stops) {
     return compound(st);
 }
 
+// разбираем if, elseif и else, в том числе альтернативную форму с endif
 Json Parser::parseIf() {
     advance();  // 'if' или 'elseif'
     expectOp("(");
     Expr c = parseExpr();
     expectOp(")");
+    // отдельно храним тело if и тело else
     Json thenS, elseS;
     if (acceptOp(":")) {
         thenS = parseStatementsUntil({"elseif", "else", "endif"});
@@ -1670,6 +1857,7 @@ Json Parser::parseIf() {
     return obj({{"type", "conditional-statement"}, {"condition", c.node}, {"if-true", thenS}, {"if-false", elseS}});
 }
 
+// создаем общий JSON-узел цикла с условиями, индексом, инициализацией, шагом и телом
 static Json loopNode(Json begin, Json end, Json index, Json init, Json step, Json body) {
     return obj({{"type", "loop-statement"},
                 {"begin-condition", std::move(begin)},
@@ -1681,12 +1869,14 @@ static Json loopNode(Json begin, Json end, Json index, Json init, Json step, Jso
 }
 
 // while (c) S  — цикл с предусловием
+// разбираем цикл while, условие которого проверяется до тела
 Json Parser::parseWhile() {
     ScopedSet<int> loop(loopDepth_, loopDepth_ + 1);
     advance();
     expectOp("(");
     Expr c = parseExpr();
     expectOp(")");
+    // поддерживаем обычную и альтернативную форму while
     Json body;
     if (acceptOp(":")) {
         body = parseStatementsUntil({"endwhile"});
@@ -1699,6 +1889,7 @@ Json Parser::parseWhile() {
 }
 
 // do S while (c);  — цикл с постусловием (end-condition — условие продолжения, как в C)
+// разбираем цикл do while, условие которого проверяется после тела
 Json Parser::parseDoWhile() {
     ScopedSet<int> loop(loopDepth_, loopDepth_ + 1);
     advance();
@@ -1712,6 +1903,7 @@ Json Parser::parseDoWhile() {
 }
 
 // Переменная цикла for — первая переменная, которой присваивают в инициализации.
+// ищем переменную счетчика в выражении инициализации цикла
 static Json findLoopIndex(const Json& n) {
     std::string t = nodeType(n);
     if (t == "sequence") {
@@ -1726,10 +1918,12 @@ static Json findLoopIndex(const Json& n) {
 }
 
 // for (init; cond; step) S
+// разбираем цикл for: инициализацию, условие, шаг и тело
 Json Parser::parseFor() {
     ScopedSet<int> loop(loopDepth_, loopDepth_ + 1);
     advance();
     expectOp("(");
+    // три части for считываются по очереди между ; и )
     Json init = parseExprList(";");
     expectOp(";");
     Json cond = parseExprList(";");
@@ -1748,12 +1942,14 @@ Json Parser::parseFor() {
 }
 
 // foreach ($coll as [$k =>] [&]$v) S
+// разбираем foreach: коллекцию, ключ, значение и тело цикла
 Json Parser::parseForeach() {
     ScopedSet<int> loop(loopDepth_, loopDepth_ + 1);
     advance();
     expectOp("(");
     Expr coll = parseExpr();
     expectKw("as");
+    // лямбда проверяет цель присваивания в foreach, byRef передается по ссылке
     auto target = [&](bool& byRef) {
         byRef = acceptOp("&");
         if (isOp("[") || isKw("list")) error("destructuring in foreach is not supported");
@@ -1795,6 +1991,7 @@ Json Parser::parseForeach() {
 }
 
 // switch: варианты "проваливаются" друг в друга без break, поэтому pass-control = true
+// разбираем switch и его ветви case/default
 Json Parser::parseSwitch() {
     ScopedSet<int> loop(loopDepth_, loopDepth_ + 1);
     advance();
@@ -1804,6 +2001,7 @@ Json Parser::parseSwitch() {
     bool alt = acceptOp(":");
     if (!alt) expectOp("{");
     acceptOp(";");  // PHP допускает одну ';' перед первым case
+    // каждую ветку switch сохраняем в массиве variants
     Json variants = Json::array();
     while (true) {
         if (alt && acceptKw("endswitch")) {
@@ -1828,6 +2026,7 @@ Json Parser::parseSwitch() {
 }
 
 // break [N]; continue [N];  — N (число уровней вложенности) записывается в label
+// разбираем break/continue и проверяем допустимую глубину выхода
 Json Parser::parseBreakContinue() {
     bool isBreak = lower(cur().text) == "break";
     advance();
@@ -1839,16 +2038,19 @@ Json Parser::parseBreakContinue() {
         lbl = Json(levels);
         advance();
     }
+    // break и continue допустимы только внутри цикла или switch
     if (loopDepth_ == 0) error(std::string("'") + (isBreak ? "break" : "continue") + "' not in the 'loop' or 'switch' context");
     if (levels > loopDepth_) error("cannot '" + std::string(isBreak ? "break" : "continue") + "' " + std::to_string(levels) + " levels");
     endStatement();
     return obj({{"type", isBreak ? "break-statement" : "continue-statement"}, {"label", lbl}});
 }
 
+// разбираем return и учитываем тип возвращаемого значения
 Json Parser::parseReturn() {
     advance();
     Json e;
     std::string t = "void";
+    // ссылка на объявленный тип результата текущей подпрограммы
     const std::string& decl = scope().declaredReturn;
     if (!isOp(";") && cur().kind != TokKind::End) {
         if (decl == "void") error("a void function must not return a value");
@@ -1866,6 +2068,7 @@ Json Parser::parseReturn() {
 }
 
 // echo a, b;  — вызов встроенной "функции" echo
+// разбираем echo как вызов функции вывода
 Json Parser::parseEcho() {
     advance();
     std::vector<Expr> args;
@@ -1877,6 +2080,7 @@ Json Parser::parseEcho() {
 }
 
 // global $a, $b;
+// разбираем объявление global, связываем имя с глобальной областью
 Json Parser::parseGlobalDecl() {
     advance();
     Json decls = Json::array();
@@ -1886,6 +2090,7 @@ Json Parser::parseGlobalDecl() {
         std::string v = cur().text;
         advance();
         std::string t;
+        // front возвращает первую, то есть основную область видимости
         auto g = scopes_.front().vars.find(v);  // тип берём из глобальной области
         if (g != scopes_.front().vars.end()) t = g->second.type;
         bool isNew = !scope().vars.count(v);
@@ -1903,6 +2108,7 @@ Json Parser::parseGlobalDecl() {
 }
 
 // static $count = 0;
+// разбираем статические переменные подпрограммы и их значения
 Json Parser::parseStaticDecl() {
     advance();
     Json decls = Json::array();
@@ -1935,6 +2141,7 @@ Json Parser::parseStaticDecl() {
 }
 
 // const PI = 3.14, E = 2.71;
+// разбираем объявления const и сохраняем типы констант
 Json Parser::parseConstDecl() {
     advance();
     Json decls = Json::array();
@@ -1959,6 +2166,7 @@ Json Parser::parseConstDecl() {
 }
 
 // define('NAME', value);  — то же, что const
+// обрабатываем define для создания глобальной константы
 Json Parser::parseDefine() {
     advance();
     expectOp("(");
@@ -1978,6 +2186,7 @@ Json Parser::parseDefine() {
     return Json();
 }
 
+// разбираем goto и сохраняем сведения о переходе для проверки в конце
 Json Parser::parseGoto() {
     advance();
     if (cur().kind != TokKind::Ident) error("label expected");
@@ -1988,9 +2197,11 @@ Json Parser::parseGoto() {
     return obj({{"type", "goto-statement"}, {"target-label", l}});
 }
 
+// разбираем метку и проверяем, не была ли она объявлена ранее
 Json Parser::parseLabel() {
     std::string l = cur().text;
     if (isReserved(lower(l))) error("unexpected keyword");
+    // emplace возвращает пару: итератор и bool; second показывает успешность вставки
     if (!scope().labels.emplace(l, cur().line).second) error("label '" + l + "' already defined");
     advance();
     advance();  // ':'
@@ -2001,6 +2212,7 @@ Json Parser::parseLabel() {
 }
 
 // function name(Type $a, &$b, $c = 1, ...$rest): Type { ... }
+// разбираем объявление PHP-функции или метода: параметры, тип результата, тело
 Json Parser::parseFunctionDecl(ClassCtx* cls) {
     expectKw("function");
     bool returnsRef = acceptOp("&");
@@ -2009,12 +2221,16 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
     advance();
     Scope sc;
     sc.name = name;
+    // создаем новую область видимости подпрограммы
     scopes_.push_back(std::move(sc));
+    // ScopedSet<int> временно сбрасывает счетчик циклов; при выходе старое значение восстанавливается
     ScopedSet<int> noLoops(loopDepth_, 0);  // break внутри функции не видит циклов снаружи
 
     expectOp("(");
+    // список параметров функции будем хранить в JSON-массиве
     Json args = Json::array();
     while (!isOp(")")) {
+        // видимость параметра конструктора PHP может обозначать одновременно объявление свойства
         std::string visibility;  // продвижение свойства в конструкторе: __construct(private int $x)
         while (isKw("public") || isKw("private") || isKw("protected") || isKw("readonly")) {
             if (!isKw("readonly")) visibility = lower(cur().text);
@@ -2029,6 +2245,7 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
             ptype = parseTypeHint();
             hasType = true;
         }
+        // проверяем передачу аргумента по ссылке и наличие переменного числа аргументов
         bool byRef = acceptOp("&");
         bool variadic = acceptOp("...");
         if (cur().kind != TokKind::Variable) error("parameter name expected");
@@ -2039,6 +2256,7 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
         if (acceptOp("=")) {  // значение по умолчанию — как аргумент "конструктора" декларатора
             Token at = cur();
             Expr d = parseExpr();
+            // проверяем допустимость выражения по умолчанию и его совместимость с объявленным типом
             requireConstExpr(d, at, /*allowNew=*/true);
             std::string dn = nodeType(d.node);
             if (hasType && (dn == "literal-constant" || dn == "array-literal") &&
@@ -2054,6 +2272,7 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
         vi.type = ptype;
         vi.declType = ptype;
         vi.explicitDecl = true;
+        // сохраняем информацию о параметре во внутренней таблице символов
         scope().vars[pname] = vi;
         scope().order.push_back(pname);
         Json d = declarator("$" + pname, ptype, init, byRef);
@@ -2070,6 +2289,7 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
                           {"const", false},
                           {"declarators", arr({declarator("$" + pname, ptype, Json::array())})}});
             f["visibility"] = visibility;
+            // если это параметр-свойство конструктора, добавляем поле в описание класса
             cls->fields.push(f);
             classes_[lower(cls->name)].props[pname] = ptype;
         }
@@ -2079,6 +2299,7 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
 
     std::string rtype;
     bool hasR = false;
+    // после двоеточия может быть указан тип возвращаемого значения
     if (acceptOp(":")) {
         rtype = parseTypeHint();
         hasR = true;
@@ -2094,6 +2315,7 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
     if (!acceptOp(";")) body = parseBlock();  // ';' — абстрактный метод / метод интерфейса
 
     if (!hasR) {  // тип результата не указан — выводим по операторам return
+        // если тип не объявлен, берем типы всех return из текущей области
         const auto& rts = scope().returnTypes;
         if (key == "__construct" || key == "__destruct") rtype = "void";
         else if (rts.empty()) rtype = body.isNull() ? "mixed" : "void";
@@ -2104,6 +2326,7 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
         if (cls) classes_[lower(cls->name)].methods.emplace(key, rtype);
         else funcTypes_.emplace(key, rtype);
     }
+    // собираем подпрограмму и убираем ее область со стека
     Json node = finishSubroutine(name, rtype, args, body);
     if (returnsRef) node["returns-reference"] = true;
     scopes_.pop_back();
@@ -2111,6 +2334,7 @@ Json Parser::parseFunctionDecl(ClassCtx* cls) {
 }
 
 // class Name extends Base implements I1, I2 { поля, константы, методы }  -> struct-type
+// разбираем класс или интерфейс, наследование, поля, методы и константы
 Json Parser::parseClassDecl() {
     bool isAbstract = false, isFinal = false;
     while (isKw("abstract") || isKw("final") || isKw("readonly")) {
@@ -2124,8 +2348,10 @@ Json Parser::parseClassDecl() {
     if (cur().kind != TokKind::Ident) error("class name expected");
     std::string className = cur().text;
     advance();
+    // по имени класса находим существующую запись или создаем новую; возвращаем ссылку
     ClassInfo& ci = classes_[lower(className)];
     Json bases = Json::array();
+    // лямбда разбирает список родительских классов или интерфейсов
     auto readNames = [&](bool setParent) {
         do {
             if (cur().kind != TokKind::Ident) error("class name expected");
@@ -2137,6 +2363,7 @@ Json Parser::parseClassDecl() {
     if (acceptKw("extends")) readNames(true);
     if (acceptKw("implements")) readNames(false);
 
+    // запоминаем предыдущий класс, чтобы потом восстановить контекст
     std::string savedClass = currentClass_;
     ClassCtx ctx;
     ctx.name = className;
@@ -2145,6 +2372,7 @@ Json Parser::parseClassDecl() {
     expectOp("{");
     while (!acceptOp("}")) {
         if (cur().kind == TokKind::End) error("unexpected end of file in class body");
+        // считываем модификаторы доступа, static и abstract
         std::string visibility = "public";
         bool isStatic = false, isAbs = false, hadModifier = false;
         while (true) {
@@ -2160,6 +2388,7 @@ Json Parser::parseClassDecl() {
             hadModifier = true;
             advance();
         }
+        // отдельно разбираем константы класса
         if (acceptKw("const")) {
             std::string ctype;
             if (cur().kind == TokKind::Ident && (peekTok(1).kind == TokKind::Ident || isOp("|", 1)))
@@ -2186,6 +2415,7 @@ Json Parser::parseClassDecl() {
             f["visibility"] = visibility;
             ctx.fields.push(f);
         } else if (isKw("function")) {
+            // передаем указатель на текущий контекст, так как разбираем метод класса
             Json m = parseFunctionDecl(&ctx);
             m["visibility"] = visibility;
             if (isStatic) m["static"] = true;
@@ -2201,6 +2431,7 @@ Json Parser::parseClassDecl() {
                 ptype = parseTypeHint();
                 hasType = true;
             }
+            // собираем все свойства, объявленные в одной инструкции
             Json decls = Json::array();
             do {
                 if (cur().kind != TokKind::Variable) error("property name expected");
@@ -2222,6 +2453,7 @@ Json Parser::parseClassDecl() {
                     if (!hasType && d.type != "null") t = d.type;
                 }
                 decls.push(declarator("$" + pn, t, init));
+                // сохраняем тип поля в таблице классов
                 classes_[lower(className)].props[pn] = t;
             } while (acceptOp(","));
             endStatement();
@@ -2230,6 +2462,7 @@ Json Parser::parseClassDecl() {
             ctx.fields.push(f);
         }
     }
+    // возвращаем предыдущий контекст и формируем итоговый JSON класса
     currentClass_ = savedClass;
 
     Json node = obj({{"type", "struct-type"},
@@ -2246,12 +2479,14 @@ Json Parser::parseClassDecl() {
 
 // enum Suit { case Hearts; case Spades; }        -> enumeration-type, значения 0, 1, ...
 // enum Status: string { case Active = 'a'; }    -> enumeration-type со значениями 'a', ...
+// разбираем перечисление PHP, его варианты и базовый тип
 Json Parser::parseEnumDecl() {
     expectKw("enum");
     if (cur().kind != TokKind::Ident) error("enum name expected");
     std::string name = cur().text;
     advance();
     std::string backing;
+    // для перечисления PHP с явными значениями допустим тип integer или string
     if (acceptOp(":")) {
         backing = parseTypeHint();
         if (backing != "integer" && backing != "string") error("enum backing type must be int or string");
@@ -2262,10 +2497,12 @@ Json Parser::parseEnumDecl() {
             advance();
         } while (acceptOp(","));
     }
+    // создаем запись о перечислении в таблице классов
     ClassInfo& ci = classes_[lower(name)];
     Json values = Json::array();
     long long ordinal = 0;
     expectOp("{");
+    // разбираем case до закрывающей фигурной скобки
     while (!acceptOp("}")) {
         if (cur().kind == TokKind::End) error("unexpected end of file in enum body");
         if (!acceptKw("case")) error("only 'case' entries are supported in enums");
@@ -2273,6 +2510,7 @@ Json Parser::parseEnumDecl() {
         std::string cn = cur().text;
         advance();
         Json value;
+        // проверяем наличие явного значения у перечисления
         if (acceptOp("=")) {
             if (backing.empty()) error("pure enum case cannot have a value");
             Token at = cur();
@@ -2281,10 +2519,12 @@ Json Parser::parseEnumDecl() {
             value = ve.node;
         } else {
             if (!backing.empty()) error("backed enum case must have a value");
+            // для простого перечисления сохраняем порядковый номер в JSON
             value = literal("integer", Json(ordinal));
         }
         value["name"] = cn;  // имя элемента перечисления (расширение схемы)
         values.push(value);
+        // тип элемента перечисления — имя самого перечисления
         ci.consts[cn] = name;  // Suit::Hearts имеет тип Suit
         ++ordinal;
         endStatement();
